@@ -1,0 +1,4 @@
+[submodule "third_party/rocei_cli"]
+	path = third_party/rocei_cli
+	url = https://github.com/hofill/rocei_cli.git
+	ignore = untracked

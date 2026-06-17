@@ -14,7 +14,7 @@ INSTALL_BIN := $(PREFIX)/bin
 SYSTEMD_UNIT_DIR ?= /etc/systemd/system
 SYSTEMD ?= 1
 
-PKCS11_SRC := third_party/rocei_pkcs11
+PKCS11_SRC := third_party/rocei_cli/rocei_pkcs11
 PKCS11_BUILD := build/rocei_pkcs11.so
 APP_FILES := sign_pdf.py linuxsign_core.py linuxsign_web.py requirements.txt README.md THIRD_PARTY_NOTICES.md
 
@@ -29,6 +29,7 @@ pkcs11:
 	$(MAKE) -C $(PKCS11_SRC)
 	mkdir -p build
 	cp $(PKCS11_SRC)/rocei_pkcs11.so $(PKCS11_BUILD)
+	rm -f $(PKCS11_SRC)/rocei_pkcs11.so
 
 preflight: pkcs11
 	$(PYTHON) sign_pdf.py --preflight --pkcs11-lib $(PKCS11_BUILD)
@@ -44,7 +45,8 @@ install: check-root pkcs11
 	install -d "$(DESTDIR)$(INSTALL_APP)" "$(DESTDIR)$(INSTALL_BUILD)" "$(DESTDIR)$(INSTALL_BIN)" "$(DESTDIR)$(SYSTEMD_UNIT_DIR)"
 	cp -a $(APP_FILES) "$(DESTDIR)$(INSTALL_APP)/"
 	cp -a third_party web_assets "$(DESTDIR)$(INSTALL_APP)/"
-	rm -f "$(DESTDIR)$(INSTALL_APP)/third_party/rocei_pkcs11/rocei_pkcs11.so"
+	rm -f "$(DESTDIR)$(INSTALL_APP)/third_party/rocei_cli/.git"
+	rm -f "$(DESTDIR)$(INSTALL_APP)/third_party/rocei_cli/rocei_pkcs11/rocei_pkcs11.so"
 	install -m 0755 "$(PKCS11_BUILD)" "$(DESTDIR)$(INSTALL_PKCS11)"
 	$(PYTHON_BOOTSTRAP) -m venv "$(DESTDIR)$(INSTALL_VENV)"
 	"$(DESTDIR)$(INSTALL_VENV)/bin/python" -m pip install -r "$(DESTDIR)$(INSTALL_APP)/requirements.txt"

@@ -5,12 +5,15 @@ Small local CLI for signing PDFs with a Romanian electronic identity card throug
 ## Setup
 
 ```bash
+git submodule update --init --recursive
 make setup
 ```
 
 This uses `/home/kiralycraft/Downloads/hf_model/venv` by default. Override it with `VENV=/path/to/venv`.
 
 `pcscd` must be running and the CEI card must be inserted.
+
+The PKCS#11 source is tracked as the `third_party/rocei_cli` Git submodule, pinned to upstream tag `v1.0.1`. `make pkcs11` builds `third_party/rocei_cli/rocei_pkcs11/rocei_pkcs11.so` locally and copies it to `build/rocei_pkcs11.so`; the shared object is a generated artifact and is not committed.
 
 ## Install
 
