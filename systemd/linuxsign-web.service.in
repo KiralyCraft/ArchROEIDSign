@@ -8,6 +8,7 @@ Type=simple
 Environment=LINUXSIGN_HOST=127.0.0.1
 Environment=LINUXSIGN_PORT=8765
 Environment=ROCEI_PKCS11_LIB=@PREFIX@/lib/linuxsign/build/rocei_pkcs11.so
+Environment=ROCEI_AUTH_PKCS11_LIB=@PREFIX@/lib/linuxsign/build/rocei_auth_pkcs11.so
 ExecStart=@PREFIX@/bin/linuxsign-web
 Restart=on-failure
 RestartSec=2

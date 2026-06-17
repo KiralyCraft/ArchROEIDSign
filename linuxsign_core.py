@@ -4,6 +4,8 @@ import ctypes
 import ctypes.util
 import hashlib
 import os
+import shutil
+import subprocess
 from dataclasses import dataclass
 from datetime import datetime
 from io import BytesIO
@@ -15,10 +17,17 @@ APP_ROOT = Path(__file__).resolve().parent
 SOURCE_PKCS11_LIB = APP_ROOT / "build" / "rocei_pkcs11.so"
 INSTALLED_PKCS11_LIB = APP_ROOT.parent / "build" / "rocei_pkcs11.so"
 DEFAULT_PKCS11_LIB = SOURCE_PKCS11_LIB if SOURCE_PKCS11_LIB.exists() else INSTALLED_PKCS11_LIB
+SOURCE_AUTH_PKCS11_LIB = APP_ROOT / "build" / "rocei_auth_pkcs11.so"
+INSTALLED_AUTH_PKCS11_LIB = APP_ROOT.parent / "build" / "rocei_auth_pkcs11.so"
+DEFAULT_AUTH_PKCS11_LIB = SOURCE_AUTH_PKCS11_LIB if SOURCE_AUTH_PKCS11_LIB.exists() else INSTALLED_AUTH_PKCS11_LIB
 DEFAULT_CERT_LABEL = "Certificate ECC Advanced Signature"
 DEFAULT_KEY_LABEL = "Private Key ECC Advanced Signature"
+DEFAULT_AUTH_CERT_LABEL = "Certificate ECC Authentication"
+DEFAULT_AUTH_KEY_LABEL = "Private Key ECC Authentication"
 DEFAULT_FIELD_NAME = "Signature1"
 MAX_PDF_BYTES = 80 * 1024 * 1024
+DEFAULT_NSS_MODULE_NAME = "LinuxSign RO CEI Auth"
+MAI_CEI_AUTH_URL = "https://cei-auth-hub.mai.gov.ro/site/autentificare-cei"
 
 
 class AppError(RuntimeError):
@@ -303,6 +312,187 @@ def status_report(pkcs11_lib: Path, *, cert_label: str = DEFAULT_CERT_LABEL, slo
     except Exception as exc:
         status["errors"].append(f"Unexpected status error: {exc}")
     return status
+
+
+def default_nssdb_path() -> Path:
+    configured = os.environ.get("LINUXSIGN_NSSDB")
+    if configured:
+        return Path(configured).expanduser()
+    return Path.home() / ".pki" / "nssdb"
+
+
+def nssdb_spec(nssdb: Path) -> str:
+    return f"sql:{nssdb.expanduser()}"
+
+
+def same_path(left: Path, right: Path) -> bool:
+    return left.expanduser().resolve(strict=False) == right.expanduser().resolve(strict=False)
+
+
+def first_command(names: tuple[str, ...]) -> str | None:
+    for name in names:
+        path = shutil.which(name)
+        if path:
+            return path
+    return None
+
+
+def chromium_path(requested: str | None = None) -> str | None:
+    if requested:
+        return shutil.which(requested) or requested
+    return first_command(("chromium", "google-chrome", "chrome", "brave", "vivaldi"))
+
+
+def tool_path(name: str) -> str | None:
+    return shutil.which(name)
+
+
+def nssdb_initialized(nssdb: Path) -> bool:
+    nssdb = nssdb.expanduser()
+    return (nssdb / "cert9.db").exists() and (nssdb / "pkcs11.txt").exists()
+
+
+def nssdb_writable(nssdb: Path) -> bool:
+    nssdb = nssdb.expanduser()
+    if nssdb.exists():
+        return nssdb.is_dir() and os.access(nssdb, os.W_OK)
+    parent = nssdb.parent
+    return parent.exists() and os.access(parent, os.W_OK)
+
+
+def run_tool(args: list[str]) -> subprocess.CompletedProcess[str]:
+    return subprocess.run(args, text=True, stdout=subprocess.PIPE, stderr=subprocess.PIPE, check=False)
+
+
+def require_tool(name: str) -> str:
+    path = tool_path(name)
+    if not path:
+        fail(f"Required command not found on PATH: {name}")
+    return path
+
+
+def modutil_list(nssdb: Path) -> tuple[str, str, int]:
+    modutil = tool_path("modutil")
+    if not modutil:
+        return "", "modutil is not installed.", 127
+    if not nssdb_initialized(nssdb):
+        return "", "NSS database is not initialized.", 1
+    proc = run_tool([modutil, "-dbdir", nssdb_spec(nssdb), "-list"])
+    return proc.stdout, proc.stderr, proc.returncode
+
+
+def nss_module_registered(nssdb: Path, module_name: str = DEFAULT_NSS_MODULE_NAME) -> bool:
+    stdout, _, returncode = modutil_list(nssdb)
+    if returncode != 0:
+        return False
+    needle = f". {module_name}"
+    return any(line.strip().endswith(needle) for line in stdout.splitlines())
+
+
+def ensure_nssdb(nssdb: Path) -> None:
+    certutil = require_tool("certutil")
+    nssdb = nssdb.expanduser()
+    if not nssdb_writable(nssdb):
+        fail(f"NSS database path is not writable from this process: {nssdb}")
+    nssdb.mkdir(parents=True, exist_ok=True)
+    if nssdb_initialized(nssdb):
+        return
+    proc = run_tool([certutil, "-N", "-d", nssdb_spec(nssdb), "--empty-password"])
+    if proc.returncode != 0:
+        fail(f"Could not initialize NSS database: {proc.stderr.strip() or proc.stdout.strip()}")
+
+
+def register_chromium_nss_module(
+    auth_pkcs11_lib: Path,
+    *,
+    nssdb: Path | None = None,
+    module_name: str = DEFAULT_NSS_MODULE_NAME,
+) -> dict:
+    pkcs11_path = require_pkcs11_lib(auth_pkcs11_lib)
+    nssdb = (nssdb or default_nssdb_path()).expanduser()
+    modutil = require_tool("modutil")
+    ensure_nssdb(nssdb)
+
+    if nss_module_registered(nssdb, module_name):
+        return {"ok": True, "changed": False, "message": "Chromium NSS module is already registered."}
+
+    proc = run_tool([modutil, "-dbdir", nssdb_spec(nssdb), "-add", module_name, "-libfile", str(pkcs11_path), "-force"])
+    if proc.returncode != 0:
+        fail(f"Could not register Chromium NSS module: {proc.stderr.strip() or proc.stdout.strip()}")
+    return {"ok": True, "changed": True, "message": "Chromium NSS module registered."}
+
+
+def unregister_chromium_nss_module(
+    *,
+    nssdb: Path | None = None,
+    module_name: str = DEFAULT_NSS_MODULE_NAME,
+) -> dict:
+    nssdb = (nssdb or default_nssdb_path()).expanduser()
+    modutil = require_tool("modutil")
+    if not nssdb_initialized(nssdb) or not nss_module_registered(nssdb, module_name):
+        return {"ok": True, "changed": False, "message": "Chromium NSS module is not registered."}
+    proc = run_tool([modutil, "-dbdir", nssdb_spec(nssdb), "-delete", module_name, "-force"])
+    if proc.returncode != 0:
+        fail(f"Could not unregister Chromium NSS module: {proc.stderr.strip() or proc.stdout.strip()}")
+    return {"ok": True, "changed": True, "message": "Chromium NSS module unregistered."}
+
+
+def launch_mai_login(
+    *,
+    browser: str | None = None,
+    url: str = MAI_CEI_AUTH_URL,
+    nssdb: Path | None = None,
+    module_name: str = DEFAULT_NSS_MODULE_NAME,
+) -> dict:
+    nssdb = (nssdb or default_nssdb_path()).expanduser()
+    if not same_path(nssdb, default_nssdb_path()):
+        fail("Opening Chromium is only supported with the default user NSS database at ~/.pki/nssdb.")
+    if not nss_module_registered(nssdb, module_name):
+        fail("Chromium NSS module is not registered. Register it before opening MAI CEI login.")
+    browser_path = chromium_path(browser)
+    if not browser_path:
+        fail("Chromium-compatible browser not found on PATH.")
+    subprocess.Popen([browser_path, url], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, start_new_session=True)
+    return {"ok": True, "browser": browser_path, "url": url}
+
+
+def auth_status_report(
+    auth_pkcs11_lib: Path,
+    *,
+    nssdb: Path | None = None,
+    module_name: str = DEFAULT_NSS_MODULE_NAME,
+    browser: str | None = None,
+    slot_index: int = 0,
+) -> dict:
+    nssdb = (nssdb or default_nssdb_path()).expanduser()
+    card = status_report(auth_pkcs11_lib, cert_label=DEFAULT_AUTH_CERT_LABEL, slot_index=slot_index)
+    stdout, stderr, returncode = modutil_list(nssdb)
+    registered = returncode == 0 and any(line.strip().endswith(f". {module_name}") for line in stdout.splitlines())
+    open_supported = same_path(nssdb, default_nssdb_path())
+    return {
+        "ok": True,
+        "login_url": MAI_CEI_AUTH_URL,
+        "browser": {
+            "requested": browser or "",
+            "path": chromium_path(browser),
+        },
+        "tools": {
+            "modutil": tool_path("modutil"),
+            "certutil": tool_path("certutil"),
+        },
+        "nss": {
+            "db": str(nssdb),
+            "default_db": str(default_nssdb_path()),
+            "spec": nssdb_spec(nssdb),
+            "initialized": nssdb_initialized(nssdb),
+            "writable": nssdb_writable(nssdb),
+            "module_name": module_name,
+            "module_registered": registered,
+            "open_supported": open_supported,
+            "modutil_error": "" if returncode == 0 else (stderr.strip() or "NSS database is not initialized."),
+        },
+        "card": card,
+    }
 
 
 def require_pdf_bytes(pdf_data: bytes) -> bytes:

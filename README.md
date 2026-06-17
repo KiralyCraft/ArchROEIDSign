@@ -13,7 +13,12 @@ This uses `/home/kiralycraft/Downloads/hf_model/venv` by default. Override it wi
 
 `pcscd` must be running and the CEI card must be inserted.
 
-The PKCS#11 source is tracked as the `third_party/rocei_cli` Git submodule, pinned to upstream tag `v1.0.1`. `make pkcs11` builds `third_party/rocei_cli/rocei_pkcs11/rocei_pkcs11.so` locally and copies it to `build/rocei_pkcs11.so`; the shared object is a generated artifact and is not committed.
+The PKCS#11 source is tracked as the `third_party/rocei_cli` Git submodule, pinned to upstream tag `v1.0.1`. `make pkcs11` builds two local shared objects from that source:
+
+- `build/rocei_pkcs11.so` for advanced PDF signing
+- `build/rocei_auth_pkcs11.so` for Chromium/MAI authentication
+
+The shared objects are generated artifacts and are not committed.
 
 ## Install
 
@@ -74,13 +79,36 @@ http://127.0.0.1:8765/
 
 The web UI shows `pcscd`, reader, card, and signing-certificate status. It lets you select a PDF, draw/move/resize the visible banner rectangle, enter the CEI signing PIN, and download the signed PDF. The PIN is used only for the signing request and is not stored.
 
-Manual service commands:
+The installed web service is system-wide and runs as a restricted systemd service. It starts with:
+
+```bash
+sudo systemctl status linuxsign-web.service
+```
+
+Manual commands:
 
 ```bash
 linuxsign-web --open
 linuxsign-sign input.pdf --place
-systemctl status linuxsign-web.service
+linuxsign-mai-login --status
+linuxsign-mai-login --register-chromium
+linuxsign-mai-login --open
 ```
+
+Chromium login registration is still per desktop profile because Chromium reads `~/.pki/nssdb` from the logged-in user. Run `linuxsign-mai-login --register-chromium` as the desktop user that will open MAI Hub; the system service deliberately does not modify a user's browser profile.
+
+## MAI Hub Login
+
+CEI login at `hub.mai.gov.ro` uses the card's authentication certificate and the 4-digit authentication PIN. LinuxSign builds an open-source authentication PKCS#11 module and can register it in Chromium's NSS database:
+
+```bash
+make pkcs11
+./mai_login.py --status
+./mai_login.py --register-chromium
+./mai_login.py --open
+```
+
+Registration uses the default Chromium NSS database at `~/.pki/nssdb` and the module name `LinuxSign RO CEI Auth`. The app does not collect or store the authentication PIN; Chromium/NSS prompts for it when MAI requests the client certificate.
 
 ## Notes
 

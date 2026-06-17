@@ -1,3 +1,4 @@
 #!/bin/sh
 export ROCEI_PKCS11_LIB="${ROCEI_PKCS11_LIB:-@PREFIX@/lib/linuxsign/build/rocei_pkcs11.so}"
+export ROCEI_AUTH_PKCS11_LIB="${ROCEI_AUTH_PKCS11_LIB:-@PREFIX@/lib/linuxsign/build/rocei_auth_pkcs11.so}"
 exec @PREFIX@/lib/linuxsign/venv/bin/python @PREFIX@/lib/linuxsign/app/linuxsign_web.py "$@"

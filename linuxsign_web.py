@@ -7,6 +7,7 @@ import json
 import os
 import re
 import sys
+import threading
 import webbrowser
 from http import HTTPStatus
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
@@ -14,16 +15,23 @@ from pathlib import Path
 
 from linuxsign_core import (
     APP_ROOT,
+    DEFAULT_AUTH_PKCS11_LIB,
     DEFAULT_CERT_LABEL,
     DEFAULT_FIELD_NAME,
     DEFAULT_KEY_LABEL,
+    DEFAULT_NSS_MODULE_NAME,
     DEFAULT_PKCS11_LIB,
     MAX_PDF_BYTES,
     AppError,
     SignatureOptions,
+    auth_status_report,
+    default_nssdb_path,
+    launch_mai_login,
+    register_chromium_nss_module,
     require_pkcs11_lib,
     sign_pdf_bytes,
     status_report,
+    unregister_chromium_nss_module,
 )
 
 
@@ -44,6 +52,8 @@ button:hover { background: #455469; }
 button:disabled { opacity: .45; cursor: default; }
 .primary { background: #0b6fc6; }
 .primary:hover { background: #095da6; }
+.secondary { background: #eef2f7; color: #223044; border: 1px solid #cbd3df; }
+.secondary:hover { background: #e1e7f0; }
 .danger { color: #8f1d1d; }
 .status-row { display: flex; gap: 8px; margin-left: auto; flex-wrap: wrap; justify-content: flex-end; }
 .pill { border-radius: 999px; padding: 4px 10px; font-size: 12px; background: #596273; color: #fff; white-space: nowrap; }
@@ -125,6 +135,16 @@ main { padding: 18px; overflow: auto; }
       <h2>Status</h2>
       <p id="detailStatus" class="meta">Checking reader status...</p>
     </section>
+    <section class="panel">
+      <h2>MAI Hub Login</h2>
+      <p id="maiStatus" class="meta">Checking Chromium login status...</p>
+      <div class="row">
+        <button id="registerMai" class="secondary" type="button">Register</button>
+        <button id="openMai" class="primary" type="button">Open Login</button>
+      </div>
+      <button id="unregisterMai" class="secondary" type="button">Unregister</button>
+      <p id="maiMessage"></p>
+    </section>
   </aside>
   <main>
     <div id="viewer">
@@ -144,6 +164,7 @@ const MIN_W = 90;
 const MIN_H = 36;
 let pdfDoc = null, pageNum = 1, viewport = null, pdfBytes = null, fileName = "document.pdf";
 let mode = null, start = null, box = null;
+let statusPolling = false, statusPaused = false;
 const canvas = document.getElementById("pdf");
 const ctx = canvas.getContext("2d");
 const overlay = document.getElementById("overlay");
@@ -155,6 +176,11 @@ const signBtn = document.getElementById("sign");
 const pageInfo = document.getElementById("pageInfo");
 const message = document.getElementById("message");
 const detailStatus = document.getElementById("detailStatus");
+const maiStatus = document.getElementById("maiStatus");
+const maiMessage = document.getElementById("maiMessage");
+const registerMaiBtn = document.getElementById("registerMai");
+const unregisterMaiBtn = document.getElementById("unregisterMai");
+const openMaiBtn = document.getElementById("openMai");
 
 function setPill(id, ok, text) {
   const el = document.getElementById(id);
@@ -340,8 +366,68 @@ async function pollStatus() {
     detailStatus.textContent = err.message;
   }
 }
-pollStatus();
-setInterval(pollStatus, 2000);
+function setMaiButtons(status) {
+  const ready = status && status.nss && status.card;
+  registerMaiBtn.disabled = !(ready && status.nss.writable && status.tools.modutil && status.tools.certutil);
+  unregisterMaiBtn.disabled = !(ready && status.nss.module_registered && status.tools.modutil);
+  openMaiBtn.disabled = !(ready && status.nss.module_registered && status.nss.open_supported && status.browser.path);
+}
+async function pollMaiStatus() {
+  try {
+    const response = await fetch("/api/mai/status");
+    const status = await response.json();
+    const lines = [];
+    if (status.browser && status.browser.path) lines.push(`Browser: ${status.browser.path}`);
+    else lines.push("Browser: not found");
+    if (status.nss) lines.push(`NSS module: ${status.nss.module_registered ? "registered" : "not registered"}`);
+    if (status.card && status.card.token && status.card.token.label) lines.push(`Token: ${status.card.token.label}`);
+    if (status.card) lines.push(`Authentication certificate: ${status.card.certificate_present ? "present" : "not detected"}`);
+    if (status.card && status.card.errors && status.card.errors.length) lines.push(`Error: ${status.card.errors.join("; ")}`);
+    if (status.nss && status.nss.modutil_error && !status.nss.module_registered) lines.push(`NSS: ${status.nss.modutil_error}`);
+    maiStatus.textContent = lines.join("\\n");
+    setMaiButtons(status);
+  } catch (err) {
+    maiStatus.textContent = err.message;
+    registerMaiBtn.disabled = true;
+    unregisterMaiBtn.disabled = true;
+    openMaiBtn.disabled = true;
+  }
+}
+async function maiAction(path, label) {
+  statusPaused = true;
+  maiMessage.textContent = label + "...";
+  maiMessage.className = "";
+  registerMaiBtn.disabled = true;
+  unregisterMaiBtn.disabled = true;
+  openMaiBtn.disabled = true;
+  try {
+    const response = await fetch(path, { method: "POST" });
+    const payload = await response.json();
+    if (!response.ok || !payload.ok) throw new Error(payload.error || "Action failed.");
+    maiMessage.textContent = payload.message || "Done.";
+  } catch (err) {
+    maiMessage.textContent = err.message;
+    maiMessage.className = "danger";
+  } finally {
+    statusPaused = false;
+    pollAllStatus();
+  }
+}
+registerMaiBtn.onclick = () => maiAction("/api/mai/register-chromium", "Registering");
+unregisterMaiBtn.onclick = () => maiAction("/api/mai/unregister-chromium", "Unregistering");
+openMaiBtn.onclick = () => maiAction("/api/mai/open", "Opening");
+async function pollAllStatus() {
+  if (statusPolling || statusPaused) return;
+  statusPolling = true;
+  try {
+    await pollStatus();
+    await pollMaiStatus();
+  } finally {
+    statusPolling = false;
+  }
+}
+pollAllStatus();
+setInterval(pollAllStatus, 3000);
 prevBtn.disabled = true;
 nextBtn.disabled = true;
 </script>
@@ -355,9 +441,13 @@ def parse_args() -> argparse.Namespace:
     parser.add_argument("--host", default=os.environ.get("LINUXSIGN_HOST", "127.0.0.1"))
     parser.add_argument("--port", type=int, default=int(os.environ.get("LINUXSIGN_PORT", "8765")))
     parser.add_argument("--pkcs11-lib", type=Path, default=Path(os.environ.get("ROCEI_PKCS11_LIB", DEFAULT_PKCS11_LIB)))
+    parser.add_argument("--auth-pkcs11-lib", type=Path, default=Path(os.environ.get("ROCEI_AUTH_PKCS11_LIB", DEFAULT_AUTH_PKCS11_LIB)))
     parser.add_argument("--slot", type=int, default=int(os.environ.get("LINUXSIGN_SLOT", "0")))
     parser.add_argument("--cert-label", default=os.environ.get("LINUXSIGN_CERT_LABEL", DEFAULT_CERT_LABEL))
     parser.add_argument("--key-label", default=os.environ.get("LINUXSIGN_KEY_LABEL", DEFAULT_KEY_LABEL))
+    parser.add_argument("--nssdb", type=Path, default=default_nssdb_path())
+    parser.add_argument("--nss-module-name", default=os.environ.get("LINUXSIGN_NSS_MODULE_NAME", DEFAULT_NSS_MODULE_NAME))
+    parser.add_argument("--browser", default=os.environ.get("LINUXSIGN_BROWSER", "chromium"))
     parser.add_argument("--open", action="store_true", help="Open the web UI in the default browser")
     return parser.parse_args()
 
@@ -383,12 +473,30 @@ def decode_pdf_base64(value: str) -> bytes:
 
 
 class LinuxSignServer(ThreadingHTTPServer):
-    def __init__(self, server_address, handler_class, *, pkcs11_lib: Path, slot: int, cert_label: str, key_label: str):
+    def __init__(
+        self,
+        server_address,
+        handler_class,
+        *,
+        pkcs11_lib: Path,
+        auth_pkcs11_lib: Path,
+        slot: int,
+        cert_label: str,
+        key_label: str,
+        nssdb: Path,
+        nss_module_name: str,
+        browser: str,
+    ):
         super().__init__(server_address, handler_class)
         self.pkcs11_lib = pkcs11_lib
+        self.auth_pkcs11_lib = auth_pkcs11_lib
         self.slot = slot
         self.cert_label = cert_label
         self.key_label = key_label
+        self.nssdb = nssdb
+        self.nss_module_name = nss_module_name
+        self.browser = browser
+        self.card_lock = threading.Lock()
 
 
 class LinuxSignHandler(BaseHTTPRequestHandler):
@@ -401,7 +509,23 @@ class LinuxSignHandler(BaseHTTPRequestHandler):
         if self.path == "/":
             self.send_bytes(HTTPStatus.OK, "text/html; charset=utf-8", WEB_HTML.encode("utf-8"))
         elif self.path == "/api/status":
-            self.send_json(HTTPStatus.OK, status_report(self.server.pkcs11_lib, cert_label=self.server.cert_label, slot_index=self.server.slot))
+            with self.server.card_lock:
+                payload = status_report(self.server.pkcs11_lib, cert_label=self.server.cert_label, slot_index=self.server.slot)
+            self.send_json(HTTPStatus.OK, payload)
+        elif self.path == "/api/mai/status":
+            with self.server.card_lock:
+                payload = auth_status_report(
+                    self.server.auth_pkcs11_lib,
+                    nssdb=self.server.nssdb,
+                    module_name=self.server.nss_module_name,
+                    browser=self.server.browser,
+                    slot_index=self.server.slot,
+                )
+            self.send_json(HTTPStatus.OK, payload)
+        elif self.path == "/favicon.ico":
+            self.send_response(HTTPStatus.NO_CONTENT)
+            self.send_header("Cache-Control", "max-age=86400")
+            self.end_headers()
         elif self.path == "/assets/pdf.min.js":
             self.send_file(APP_ROOT / "web_assets" / "pdf.min.js", "application/javascript")
         elif self.path == "/assets/pdf.worker.min.js":
@@ -410,6 +534,44 @@ class LinuxSignHandler(BaseHTTPRequestHandler):
             self.send_json(HTTPStatus.NOT_FOUND, {"ok": False, "error": "Not found."})
 
     def do_POST(self):
+        if self.path == "/api/sign":
+            self.handle_sign()
+        elif self.path.startswith("/api/mai/"):
+            self.handle_mai_action()
+        else:
+            self.send_json(HTTPStatus.NOT_FOUND, {"ok": False, "error": "Not found."})
+
+    def handle_mai_action(self) -> None:
+        try:
+            with self.server.card_lock:
+                if self.path == "/api/mai/register-chromium":
+                    payload = register_chromium_nss_module(
+                        self.server.auth_pkcs11_lib,
+                        nssdb=self.server.nssdb,
+                        module_name=self.server.nss_module_name,
+                    )
+                elif self.path == "/api/mai/unregister-chromium":
+                    payload = unregister_chromium_nss_module(
+                        nssdb=self.server.nssdb,
+                        module_name=self.server.nss_module_name,
+                    )
+                elif self.path == "/api/mai/open":
+                    payload = launch_mai_login(
+                        browser=self.server.browser,
+                        nssdb=self.server.nssdb,
+                        module_name=self.server.nss_module_name,
+                    )
+                    payload["message"] = "MAI CEI login opened in Chromium."
+                else:
+                    self.send_json(HTTPStatus.NOT_FOUND, {"ok": False, "error": "Not found."})
+                    return
+            self.send_json(HTTPStatus.OK, payload)
+        except AppError as exc:
+            self.send_json(HTTPStatus.BAD_REQUEST, {"ok": False, "error": str(exc)})
+        except Exception as exc:
+            self.send_json(HTTPStatus.INTERNAL_SERVER_ERROR, {"ok": False, "error": f"Unexpected server error: {exc}"})
+
+    def handle_sign(self) -> None:
         if self.path != "/api/sign":
             self.send_json(HTTPStatus.NOT_FOUND, {"ok": False, "error": "Not found."})
             return
@@ -438,7 +600,8 @@ class LinuxSignHandler(BaseHTTPRequestHandler):
                 page=page,
                 box=box,
             )
-            signed = sign_pdf_bytes(pdf_data, pin, options)
+            with self.server.card_lock:
+                signed = sign_pdf_bytes(pdf_data, pin, options)
             filename = safe_filename(str(payload.get("filename", "document.pdf")))
             self.send_json(
                 HTTPStatus.OK,
@@ -491,6 +654,7 @@ def main() -> int:
     args = parse_args()
     try:
         pkcs11_lib = require_pkcs11_lib(args.pkcs11_lib)
+        auth_pkcs11_lib = require_pkcs11_lib(args.auth_pkcs11_lib)
     except AppError as exc:
         print(f"error: {exc}", file=sys.stderr)
         return 2
@@ -499,9 +663,13 @@ def main() -> int:
         (args.host, args.port),
         LinuxSignHandler,
         pkcs11_lib=pkcs11_lib,
+        auth_pkcs11_lib=auth_pkcs11_lib,
         slot=args.slot,
         cert_label=args.cert_label,
         key_label=args.key_label,
+        nssdb=args.nssdb,
+        nss_module_name=args.nss_module_name,
+        browser=args.browser,
     )
     url = f"http://{args.host}:{args.port}/"
     print(f"LinuxSign web service listening on {url}")
