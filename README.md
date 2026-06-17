@@ -12,6 +12,26 @@ This uses `/home/kiralycraft/Downloads/hf_model/venv` by default. Override it wi
 
 `pcscd` must be running and the CEI card must be inserted.
 
+## Install
+
+```bash
+sudo make install
+```
+
+This installs the app into `/usr/local/lib/linuxsign`, creates a dedicated venv in `/usr/local/lib/linuxsign/venv`, installs wrappers in `/usr/local/bin`, installs `linuxsign-web.service`, starts/enables `pcscd.socket`, and starts/enables the web service.
+
+To test the install layout without touching the system:
+
+```bash
+make install DESTDIR=/tmp/linuxsign-root SYSTEMD=0
+```
+
+To remove the installed app:
+
+```bash
+sudo make uninstall
+```
+
 ## Usage
 
 ```bash
@@ -40,6 +60,24 @@ Useful options:
 `--place` opens a local browser page where you draw the visible banner rectangle. After drawing it, you can move or resize the rectangle before pressing `Use Box`; the terminal then continues to the CEI signing PIN prompt.
 
 The app prompts for the CEI signing PIN. It does not store PINs.
+
+## Web Service
+
+After installation, systemd starts a localhost-only web signer at:
+
+```text
+http://127.0.0.1:8765/
+```
+
+The web UI shows `pcscd`, reader, card, and signing-certificate status. It lets you select a PDF, draw/move/resize the visible banner rectangle, enter the CEI signing PIN, and download the signed PDF. The PIN is used only for the signing request and is not stored.
+
+Manual service commands:
+
+```bash
+linuxsign-web --open
+linuxsign-sign input.pdf --place
+systemctl status linuxsign-web.service
+```
 
 ## Notes
 

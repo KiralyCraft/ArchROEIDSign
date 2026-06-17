@@ -1,0 +1,22 @@
+[Unit]
+Description=LinuxSign CEI local web signer
+Wants=pcscd.socket
+After=pcscd.socket
+
+[Service]
+Type=simple
+Environment=LINUXSIGN_HOST=127.0.0.1
+Environment=LINUXSIGN_PORT=8765
+Environment=ROCEI_PKCS11_LIB=@PREFIX@/lib/linuxsign/build/rocei_pkcs11.so
+ExecStart=@PREFIX@/bin/linuxsign-web
+Restart=on-failure
+RestartSec=2
+DynamicUser=yes
+NoNewPrivileges=yes
+PrivateTmp=yes
+ProtectHome=yes
+ProtectSystem=strict
+ReadOnlyPaths=@PREFIX@/lib/linuxsign @PREFIX@/bin
+
+[Install]
+WantedBy=multi-user.target

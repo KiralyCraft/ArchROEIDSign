@@ -3,230 +3,34 @@ from __future__ import annotations
 
 import argparse
 import getpass
-import hashlib
 import json
 import os
 import socket
 import sys
 import threading
 import webbrowser
-from datetime import datetime
 from http.server import BaseHTTPRequestHandler, HTTPServer
-from io import BytesIO
 from pathlib import Path
-from typing import Iterable
 
-
-DEFAULT_PKCS11_LIB = Path(__file__).resolve().parent / "build" / "rocei_pkcs11.so"
-DEFAULT_CERT_LABEL = "Certificate ECC Advanced Signature"
-DEFAULT_KEY_LABEL = "Private Key ECC Advanced Signature"
-DEFAULT_FIELD_NAME = "Signature1"
-
-
-class AppError(RuntimeError):
-    pass
-
-
-def parse_args() -> argparse.Namespace:
-    parser = argparse.ArgumentParser(
-        description="Sign a PDF with the Romanian CEI card through the open-source RO CEI PKCS#11 module.",
-    )
-    parser.add_argument("input", nargs="?", type=Path, help="PDF to sign")
-    parser.add_argument("-o", "--output", type=Path, help="Signed output PDF")
-    parser.add_argument(
-        "--pkcs11-lib",
-        type=Path,
-        default=Path(os.environ.get("ROCEI_PKCS11_LIB", DEFAULT_PKCS11_LIB)),
-        help=f"PKCS#11 module path (default: {DEFAULT_PKCS11_LIB})",
-    )
-    parser.add_argument("--slot", type=int, default=0, help="Token slot index among present tokens")
-    parser.add_argument("--cert-label", default=DEFAULT_CERT_LABEL, help="Certificate object label")
-    parser.add_argument("--key-label", default=DEFAULT_KEY_LABEL, help="Private key object label")
-    parser.add_argument("--field-name", default=DEFAULT_FIELD_NAME, help="PDF signature field name")
-    parser.add_argument("--reason", default="", help="Signature reason metadata")
-    parser.add_argument("--location", default="", help="Signature location metadata")
-    parser.add_argument("--contact", default="", help="Signature contact metadata")
-    parser.add_argument("--place", action="store_true", help="Open a browser UI to draw/move/resize the visible stamp box")
-    parser.add_argument("--no-visible", action="store_true", help="Create an invisible PDF signature")
-    parser.add_argument("--force", action="store_true", help="Overwrite output if it already exists")
-    parser.add_argument(
-        "--preflight",
-        action="store_true",
-        help="Check that the PKCS#11 module, card token, and signing certificate are visible",
-    )
-    parser.add_argument(
-        "--verbose-cert",
-        action="store_true",
-        help="Print full certificate subject and serial during --preflight",
-    )
-    return parser.parse_args()
-
-
-def fail(message: str) -> None:
-    raise AppError(message)
-
-
-def require_pkcs11_lib(path: Path) -> Path:
-    resolved = path.expanduser().resolve()
-    if not resolved.exists():
-        fail(
-            f"PKCS#11 library not found: {resolved}\n"
-            "Run `make pkcs11`, or pass --pkcs11-lib /path/to/rocei_pkcs11.so."
-        )
-    if not resolved.is_file():
-        fail(f"PKCS#11 library is not a file: {resolved}")
-    return resolved
-
-
-def load_pkcs11_library(path: Path):
-    try:
-        import pkcs11
-    except ImportError as exc:
-        fail(
-            "Missing Python dependency `python-pkcs11`.\n"
-            "Run `make deps` with the target venv, then retry."
-        )
-        raise AssertionError from exc
-
-    try:
-        return pkcs11.lib(str(path))
-    except Exception as exc:
-        fail(f"Could not load PKCS#11 library {path}: {exc}")
-        raise AssertionError from exc
-
-
-def get_present_slots(lib) -> list:
-    try:
-        slots = list(lib.get_slots(token_present=True))
-    except Exception as exc:
-        fail(
-            f"Could not enumerate PKCS#11 token slots: {exc}\n"
-            "Check that pcscd is running, the reader is connected, and the card is inserted."
-        )
-        raise AssertionError from exc
-
-    if not slots:
-        fail("No token slots found. Check that pcscd is running and the CEI card is inserted.")
-    return slots
-
-
-def choose_slot(slots: list, slot_index: int):
-    if slot_index < 0 or slot_index >= len(slots):
-        fail(f"Slot index {slot_index} is invalid; {len(slots)} token slot(s) are present.")
-    return slots[slot_index]
-
-
-def token_description(token) -> str:
-    parts = []
-    for attr in ("label", "manufacturer_id", "model", "serial"):
-        value = getattr(token, attr, None)
-        if value:
-            if isinstance(value, bytes):
-                value = value.decode("utf-8", "replace")
-            parts.append(f"{attr}={str(value).strip()}")
-    return ", ".join(parts) if parts else repr(token)
-
-
-def open_public_session(token):
-    try:
-        return token.open()
-    except Exception as exc:
-        fail(f"Could not open a public card session: {exc}")
-        raise AssertionError from exc
-
-
-def iter_certificates(session) -> Iterable[tuple[str, bytes | None]]:
-    try:
-        from pkcs11 import Attribute, ObjectClass
-    except ImportError as exc:
-        fail("Missing Python dependency `python-pkcs11`.")
-        raise AssertionError from exc
-
-    for obj in session.get_objects({Attribute.CLASS: ObjectClass.CERTIFICATE}):
-        label = "<unlabelled>"
-        value = None
-        try:
-            raw_label = obj[Attribute.LABEL]
-            label = raw_label.decode("utf-8", "replace") if isinstance(raw_label, bytes) else str(raw_label)
-        except Exception:
-            pass
-        try:
-            value = bytes(obj[Attribute.VALUE])
-        except Exception:
-            pass
-        yield label, value
-
-
-def describe_certificate(cert_der: bytes, *, verbose: bool) -> list[str]:
-    try:
-        from cryptography import x509
-        from cryptography.hazmat.backends import default_backend
-    except ImportError:
-        return [f"certificate_bytes={len(cert_der)}"]
-
-    try:
-        cert = x509.load_der_x509_certificate(cert_der, default_backend())
-    except Exception as exc:
-        return [f"certificate_bytes={len(cert_der)}", f"parse_error={exc}"]
-
-    lines = [
-        f"issuer={cert.issuer.rfc4514_string()}",
-        f"not_before={cert.not_valid_before_utc.isoformat()}",
-        f"not_after={cert.not_valid_after_utc.isoformat()}",
-        f"sha256={hashlib.sha256(cert_der).hexdigest()}",
-    ]
-    if verbose:
-        lines.insert(0, f"subject={cert.subject.rfc4514_string()}")
-        lines.insert(2, f"serial=0x{cert.serial_number:x}")
-    return lines
-
-
-def certificate_by_label(session, cert_label: str) -> bytes:
-    for label, cert_der in iter_certificates(session):
-        if label == cert_label and cert_der:
-            return cert_der
-    fail(f"Signing certificate was not found on the card: {cert_label!r}")
-    raise AssertionError("unreachable")
-
-
-def signing_name_from_certificate(cert_der: bytes) -> str:
-    try:
-        from cryptography import x509
-        from cryptography.hazmat.backends import default_backend
-        from cryptography.x509.oid import NameOID
-    except ImportError as exc:
-        fail(f"Could not parse signer name; missing cryptography dependency: {exc}")
-        raise AssertionError from exc
-
-    try:
-        cert = x509.load_der_x509_certificate(cert_der, default_backend())
-    except Exception as exc:
-        fail(f"Could not parse signing certificate from card: {exc}")
-        raise AssertionError from exc
-
-    def first_value(oid) -> str | None:
-        attrs = cert.subject.get_attributes_for_oid(oid)
-        if not attrs:
-            return None
-        value = attrs[0].value.strip()
-        return value or None
-
-    given_name = first_value(NameOID.GIVEN_NAME)
-    surname = first_value(NameOID.SURNAME)
-    if given_name and surname:
-        return f"{given_name} {surname}"
-
-    common_name = first_value(NameOID.COMMON_NAME)
-    if common_name:
-        return common_name.replace(" (Semnare)", "").strip()
-
-    fail("Could not derive a signer name from the signing certificate.")
-    raise AssertionError("unreachable")
-
-
-def signature_stamp_text(signer_name: str) -> str:
-    signed_at = datetime.now().astimezone().strftime("%Y-%m-%d %H:%M:%S %Z")
-    return f"Digitally signed by\n{signer_name}\n{signed_at}"
+from linuxsign_core import (
+    APP_ROOT,
+    DEFAULT_CERT_LABEL,
+    DEFAULT_FIELD_NAME,
+    DEFAULT_KEY_LABEL,
+    DEFAULT_PKCS11_LIB,
+    AppError,
+    SignatureOptions,
+    describe_certificate,
+    get_present_slots,
+    iter_certificates,
+    load_pkcs11_library,
+    open_public_session,
+    output_path_for,
+    require_input_pdf,
+    require_pkcs11_lib,
+    sign_pdf_file,
+    token_description_text,
+)
 
 
 PLACEMENT_HTML = """<!doctype html>
@@ -270,9 +74,9 @@ main { padding: 22px; display: flex; justify-content: center; }
     <div id="box"><span>Digitally signed by</span><span>Name from card</span><span>Current date/time</span></div>
   </div>
 </main>
-<script src="https://cdnjs.cloudflare.com/ajax/libs/pdf.js/3.11.174/pdf.min.js"></script>
+<script src="/assets/pdf.min.js"></script>
 <script>
-pdfjsLib.GlobalWorkerOptions.workerSrc = "https://cdnjs.cloudflare.com/ajax/libs/pdf.js/3.11.174/pdf.worker.min.js";
+pdfjsLib.GlobalWorkerOptions.workerSrc = "/assets/pdf.worker.min.js";
 const SCALE = 1.55;
 const MIN_W = 90;
 const MIN_H = 36;
@@ -389,6 +193,33 @@ pdfjsLib.getDocument("/pdf").promise.then(doc => {
 """
 
 
+def parse_args() -> argparse.Namespace:
+    parser = argparse.ArgumentParser(
+        description="Sign a PDF with the Romanian CEI card through the open-source RO CEI PKCS#11 module.",
+    )
+    parser.add_argument("input", nargs="?", type=Path, help="PDF to sign")
+    parser.add_argument("-o", "--output", type=Path, help="Signed output PDF")
+    parser.add_argument(
+        "--pkcs11-lib",
+        type=Path,
+        default=Path(os.environ.get("ROCEI_PKCS11_LIB", DEFAULT_PKCS11_LIB)),
+        help=f"PKCS#11 module path (default: {DEFAULT_PKCS11_LIB})",
+    )
+    parser.add_argument("--slot", type=int, default=0, help="Token slot index among present tokens")
+    parser.add_argument("--cert-label", default=DEFAULT_CERT_LABEL, help="Certificate object label")
+    parser.add_argument("--key-label", default=DEFAULT_KEY_LABEL, help="Private key object label")
+    parser.add_argument("--field-name", default=DEFAULT_FIELD_NAME, help="PDF signature field name")
+    parser.add_argument("--reason", default="", help="Signature reason metadata")
+    parser.add_argument("--location", default="", help="Signature location metadata")
+    parser.add_argument("--contact", default="", help="Signature contact metadata")
+    parser.add_argument("--place", action="store_true", help="Open a browser UI to draw/move/resize the visible stamp box")
+    parser.add_argument("--no-visible", action="store_true", help="Create an invisible PDF signature")
+    parser.add_argument("--force", action="store_true", help="Overwrite output if it already exists")
+    parser.add_argument("--preflight", action="store_true", help="Check that card/token/certificate are visible")
+    parser.add_argument("--verbose-cert", action="store_true", help="Print full certificate subject and serial during --preflight")
+    return parser.parse_args()
+
+
 def free_port() -> int:
     with socket.socket() as sock:
         sock.bind(("127.0.0.1", 0))
@@ -410,6 +241,10 @@ def pick_signature_box(pdf_path: Path) -> tuple[int, tuple[float, float, float, 
                 self.send_bytes(200, "text/html; charset=utf-8", PLACEMENT_HTML.encode("utf-8"))
             elif self.path == "/pdf":
                 self.send_bytes(200, "application/pdf", pdf_bytes)
+            elif self.path == "/assets/pdf.min.js":
+                self.send_file(APP_ROOT / "web_assets" / "pdf.min.js", "application/javascript")
+            elif self.path == "/assets/pdf.worker.min.js":
+                self.send_file(APP_ROOT / "web_assets" / "pdf.worker.min.js", "application/javascript")
             else:
                 self.send_response(404)
                 self.end_headers()
@@ -434,6 +269,15 @@ def pick_signature_box(pdf_path: Path) -> tuple[int, tuple[float, float, float, 
             self.send_bytes(200, "application/json", b'{"ok":true}')
             done.set()
 
+        def send_file(self, path: Path, content_type: str) -> None:
+            try:
+                body = path.read_bytes()
+            except OSError:
+                self.send_response(404)
+                self.end_headers()
+                return
+            self.send_bytes(200, content_type, body)
+
         def send_bytes(self, status: int, content_type: str, body: bytes) -> None:
             self.send_response(status)
             self.send_header("Content-Type", content_type)
@@ -450,7 +294,7 @@ def pick_signature_box(pdf_path: Path) -> tuple[int, tuple[float, float, float, 
     try:
         done.wait()
     except KeyboardInterrupt:
-        fail("Placement was cancelled.")
+        raise AppError("Placement was cancelled.")
     finally:
         server.shutdown()
         server.server_close()
@@ -461,16 +305,13 @@ def pick_signature_box(pdf_path: Path) -> tuple[int, tuple[float, float, float, 
 def preflight(pkcs11_lib: Path, slot_index: int, cert_label: str, *, verbose_cert: bool) -> None:
     lib = load_pkcs11_library(pkcs11_lib)
     slots = get_present_slots(lib)
-    slot = choose_slot(slots, slot_index)
-
-    try:
-        token = slot.get_token()
-    except Exception as exc:
-        fail(f"Could not access token in slot {slot_index}: {exc}")
+    if slot_index < 0 or slot_index >= len(slots):
+        raise AppError(f"Slot index {slot_index} is invalid; {len(slots)} token slot(s) are present.")
+    token = slots[slot_index].get_token()
 
     print(f"PKCS#11 library: {pkcs11_lib}")
     print(f"Present token slots: {len(slots)}")
-    print(f"Selected token: {token_description(token)}")
+    print(f"Selected token: {token_description_text(token)}")
 
     session = open_public_session(token)
     try:
@@ -479,7 +320,7 @@ def preflight(pkcs11_lib: Path, slot_index: int, cert_label: str, *, verbose_cer
         session.close()
 
     if not certs:
-        fail("No certificate objects were visible on the card.")
+        raise AppError("No certificate objects were visible on the card.")
 
     print("Visible certificates:")
     matched = False
@@ -492,160 +333,14 @@ def preflight(pkcs11_lib: Path, slot_index: int, cert_label: str, *, verbose_cer
                 print(f"      {line}")
 
     if not matched:
-        fail(f"Expected signing certificate label was not found: {cert_label!r}")
+        raise AppError(f"Expected signing certificate label was not found: {cert_label!r}")
 
 
-def require_input_pdf(path: Path | None) -> Path:
-    if path is None:
-        fail("Input PDF is required unless --preflight is used.")
-
-    resolved = path.expanduser().resolve()
-    if not resolved.exists():
-        fail(f"Input PDF not found: {resolved}")
-    if not resolved.is_file():
-        fail(f"Input path is not a file: {resolved}")
-    if resolved.suffix.lower() != ".pdf":
-        fail(f"Input file must have a .pdf extension: {resolved}")
-
-    with resolved.open("rb") as handle:
-        header = handle.read(5)
-    if header != b"%PDF-":
-        fail(f"Input file does not look like a PDF: {resolved}")
-    return resolved
-
-
-def output_path_for(input_pdf: Path, requested: Path | None, force: bool) -> Path:
-    output = requested.expanduser().resolve() if requested else input_pdf.with_name(f"signed_{input_pdf.name}")
-    if output == input_pdf:
-        fail("Output path must be different from the input PDF.")
-    if output.exists() and not force:
-        fail(f"Output already exists: {output}\nPass --force to overwrite it.")
-    output.parent.mkdir(parents=True, exist_ok=True)
-    return output
-
-
-def get_signing_pin() -> str:
-    pin = os.environ.get("ROCEI_SIGN_PIN")
-    if pin is None:
-        pin = getpass.getpass("CEI signing PIN: ")
+def signing_pin() -> str:
+    pin = getpass.getpass("CEI signing PIN: ")
     if not pin:
-        fail("Signing PIN is required.")
+        raise AppError("Signing PIN is required.")
     return pin
-
-
-def default_signature_box(reader, page_index: int) -> tuple[float, float, float, float]:
-    page_obj = reader.root["/Pages"]["/Kids"][page_index]
-    media_box = page_obj.get("/MediaBox", [0, 0, 612, 792])
-    left = float(media_box[0])
-    bottom = float(media_box[1])
-    right = float(media_box[2])
-
-    width = max(0.0, right - left)
-    box_width = min(260.0, max(190.0, width - 40.0))
-    box_height = 68.0
-    x2 = right - 20.0
-    x1 = x2 - box_width
-    y1 = bottom + 20.0
-    y2 = y1 + box_height
-    return x1, y1, x2, y2
-
-
-def sign_pdf(args: argparse.Namespace, pkcs11_lib: Path) -> Path:
-    try:
-        import pkcs11
-        from pyhanko.pdf_utils.incremental_writer import IncrementalPdfFileWriter
-        from pyhanko.pdf_utils.reader import PdfFileReader
-        from pyhanko.pdf_utils.text import TextBoxStyle
-        from pyhanko.sign import PdfSignatureMetadata
-        from pyhanko.sign.fields import SigFieldSpec, append_signature_field
-        from pyhanko.sign.pkcs11 import PKCS11Signer
-        from pyhanko.sign.signers.pdf_signer import PdfSigner
-        from pyhanko.stamp import TextStampStyle
-    except ImportError as exc:
-        fail(f"Missing Python signing dependency: {exc}\nRun `make deps`, then retry.")
-        raise AssertionError from exc
-
-    input_pdf = require_input_pdf(args.input)
-    output_pdf = output_path_for(input_pdf, args.output, args.force)
-
-    if args.no_visible and args.place:
-        fail("--place cannot be used with --no-visible.")
-
-    pdf_data = input_pdf.read_bytes()
-    reader = PdfFileReader(BytesIO(pdf_data), strict=False)
-    writer = IncrementalPdfFileWriter.from_reader(reader)
-
-    sig_page = 0
-    sig_box = None
-    if not args.no_visible:
-        if args.place:
-            sig_page, sig_box = pick_signature_box(input_pdf)
-        else:
-            sig_box = default_signature_box(reader, sig_page)
-
-    lib = load_pkcs11_library(pkcs11_lib)
-    slots = get_present_slots(lib)
-    slot = choose_slot(slots, args.slot)
-    token = slot.get_token()
-    pin = get_signing_pin()
-
-    try:
-        session = token.open(user_pin=pin)
-    except pkcs11.exceptions.PinIncorrect:
-        fail("The signing PIN was rejected by the card.")
-    except pkcs11.exceptions.PinLocked:
-        fail("The signing PIN is locked on the card.")
-    except Exception as exc:
-        fail(f"Could not open a logged-in signing session: {exc}")
-
-    try:
-        cert_der = certificate_by_label(session, args.cert_label)
-        signer_name = signing_name_from_certificate(cert_der)
-        signer = PKCS11Signer(
-            pkcs11_session=session,
-            cert_label=args.cert_label,
-            key_label=args.key_label,
-        )
-
-        if not args.no_visible:
-            append_signature_field(
-                writer,
-                SigFieldSpec(
-                    sig_field_name=args.field_name,
-                    on_page=sig_page,
-                    box=sig_box,
-                ),
-            )
-
-        metadata = PdfSignatureMetadata(
-            field_name=args.field_name,
-            reason=args.reason or None,
-            location=args.location or None,
-            contact_info=args.contact or None,
-        )
-
-        stamp_style = None
-        if not args.no_visible:
-            stamp_style = TextStampStyle(
-                stamp_text=signature_stamp_text(signer_name),
-                text_box_style=TextBoxStyle(font_size=9),
-                border_width=1,
-            )
-
-        output_buffer = BytesIO()
-        PdfSigner(metadata, signer=signer, stamp_style=stamp_style).sign_pdf(writer, output=output_buffer)
-        output_pdf.write_bytes(output_buffer.getvalue())
-        return output_pdf
-    except pkcs11.exceptions.PinIncorrect:
-        fail("The signing PIN was rejected by the card.")
-    except pkcs11.exceptions.PinLocked:
-        fail("The signing PIN is locked on the card.")
-    except Exception as exc:
-        fail(f"Signing failed: {exc}")
-    finally:
-        session.close()
-
-    raise AssertionError("unreachable")
 
 
 def main() -> int:
@@ -656,8 +351,31 @@ def main() -> int:
             preflight(pkcs11_lib, args.slot, args.cert_label, verbose_cert=args.verbose_cert)
             return 0
 
-        output = sign_pdf(args, pkcs11_lib)
-        print(f"Signed PDF written to: {output}")
+        input_pdf = require_input_pdf(args.input)
+        output_pdf = output_path_for(input_pdf, args.output, args.force)
+        if args.no_visible and args.place:
+            raise AppError("--place cannot be used with --no-visible.")
+
+        page = 0
+        box = None
+        if args.place:
+            page, box = pick_signature_box(input_pdf)
+
+        options = SignatureOptions(
+            pkcs11_lib=pkcs11_lib,
+            slot=args.slot,
+            cert_label=args.cert_label,
+            key_label=args.key_label,
+            field_name=args.field_name,
+            reason=args.reason,
+            location=args.location,
+            contact=args.contact,
+            visible=not args.no_visible,
+            page=page,
+            box=box,
+        )
+        sign_pdf_file(input_pdf, output_pdf, signing_pin(), options)
+        print(f"Signed PDF written to: {output_pdf}")
         return 0
     except AppError as exc:
         print(f"error: {exc}", file=sys.stderr)
